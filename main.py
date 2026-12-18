@@ -24,23 +24,37 @@ Strategy (deterministic, no clock, no randomness, no network):
     to save fees.
   * If fewer than 8 trades have filled by tradable bar 54, small
     probe orders are placed so the minimum-trades guardrail is met.
+
+Structure:
+  * ``ema`` -- the only indicator helper.
+  * ``Bot`` -- protocol state (history, account, entries) plus the
+    decision logic, split into target selection, buy sizing, and the
+    per-batch ``decide`` orchestration.
+  * ``main`` -- the stdin/stdout line loop.
 """
 
 import json
 import sys
 
-TOP_K = 4
-TREND_THRESHOLD = 0.002
-REBALANCE_EVERY = 12
-DRIFT_BAND = 0.02
-INITIAL_WEIGHT = 0.07
-STOP_6BAR = -0.02
-STOP_ENTRY = 0.97
+# --- Strategy parameters -------------------------------------------------
+# Portfolio construction.
+TOP_K = 4                # maximum names held at full weight
+TREND_THRESHOLD = 0.002  # minimum EMA trend score to qualify (+0.2%)
+REBALANCE_EVERY = 12     # tradable bars between rebalances
+DRIFT_BAND = 0.02        # ignore weight drifts below 2% of equity
+INITIAL_WEIGHT = 0.07    # cold-start weight per symbol before bar 12
+
+# Early-exit stops, checked on every bar.
+STOP_6BAR = -0.02        # exit if the last 6 bars fell more than 2%
+STOP_ENTRY = 0.97        # exit if more than 3% below average entry
+
+# Order protection.
 BUY_SLIPPAGE_BPS = 500
 SELL_SLIPPAGE_BPS = 1000
 
 
 def ema(values, span):
+    """Exponential moving average of ``values`` with the given span."""
     alpha = 2.0 / (span + 1)
     result = values[0]
     for value in values[1:]:
@@ -49,17 +63,25 @@ def ema(values, span):
 
 
 class Bot:
+    """Stateful strategy bot for one bars-replay session."""
+
     def __init__(self, hello):
         self.hello = hello
+
+        # Universe and fixed-point scales from the hello message.
         self.symbols = [s["symbol"] for s in hello["symbols"]]
         self.price_scale = {s["symbol"]: s["price_scale"] for s in hello["symbols"]}
         self.qty_scale = {s["symbol"]: s["qty_scale"] for s in hello["symbols"]}
         self.quote_scale = hello["capital"]["quote_scale"]
         self.warmup = int(hello.get("warmup_bars", 0) or 0)
+
+        # Caps and fee floor.
         self.max_weight = hello["caps"]["max_weight_bps"] / 10000.0
         self.max_orders = int(hello["caps"]["max_orders_per_bar"])
         self.max_positions = int(hello["caps"]["max_open_positions"])
         self.min_notional = int(hello["fees"]["min_notional_quote_units"])
+
+        # Mutable session state.
         self.history = {symbol: [] for symbol in self.symbols}
         self.cash = int(hello["capital"]["quote_units"])
         self.equity = self.cash
@@ -69,17 +91,22 @@ class Bot:
         self.pending_target = None
         self.counter = 0
 
+    # -- unit conversion --------------------------------------------------
     def price(self, symbol, raw):
+        """Convert a raw fixed-point price to a float."""
         return int(raw) / (10 ** self.price_scale[symbol])
 
     def position_value(self, symbol):
+        """Current value of a holding, in quote units."""
         qty = self.positions.get(symbol, 0)
         if qty <= 0 or not self.history[symbol]:
             return 0.0
         units = qty / (10 ** self.qty_scale[symbol])
         return units * self.history[symbol][-1] * (10 ** self.quote_scale)
 
+    # -- signal ------------------------------------------------------------
     def trend_score(self, symbol):
+        """EMA(12)/EMA(36) - 1 over closes; 0 until enough history."""
         closes = self.history[symbol]
         if len(closes) < 8:
             return 0.0
@@ -88,13 +115,18 @@ class Bot:
             return 0.0
         return ema(closes, 12) / slow - 1.0
 
+    # -- inbound state -------------------------------------------------------
     def apply_batch(self, batch):
+        """Fold one batch (bars, fills, account snapshot) into state."""
+        # Append closes, keeping at most the last 240 per symbol.
         for bar in batch["bars"]:
             symbol = bar["symbol"]
             if symbol in self.history:
                 self.history[symbol].append(self.price(symbol, bar["c"]))
                 if len(self.history[symbol]) > 240:
                     del self.history[symbol][:-240]
+
+        # Track fills; buys update the quantity-weighted entry price.
         for fill in batch["fills"]:
             if fill["status"] != "filled":
                 continue
@@ -110,6 +142,8 @@ class Bot:
                     ) / (held + qty)
                 else:
                     self.entry_price[symbol] = fill_price
+
+        # The account snapshot is authoritative for cash/equity/positions.
         account = batch["account"]
         self.cash = int(account["cash_quote_units"])
         self.equity = int(account["equity_quote_units"])
@@ -120,11 +154,13 @@ class Bot:
             if symbol not in self.positions:
                 del self.entry_price[symbol]
 
+    # -- order construction --------------------------------------------------
     def make_order(self, side, symbol, amount):
+        """Build one order dict; buys carry notional, sells carry qty."""
         self.counter += 1
         order = {
             "side": side,
-            "client_id": "o%d" % self.counter,
+            "client_id": f"o{self.counter}",
             "symbol": symbol,
             "max_slippage_bps": BUY_SLIPPAGE_BPS if side == "buy" else SELL_SLIPPAGE_BPS,
         }
@@ -134,19 +170,24 @@ class Bot:
             order["qty"] = str(int(amount))
         return order
 
+    # -- target portfolio ------------------------------------------------------
     def target_weights(self):
+        """Desired weight per symbol for the next rebalance."""
         priced = [s for s in self.symbols if self.history[s]]
         if not priced:
             return {}
+        # Cold start: half a buy-and-hold book until bar 12.
         if len(self.history[priced[0]]) < REBALANCE_EVERY:
             weight = min(INITIAL_WEIGHT, self.max_weight)
             return {symbol: weight for symbol in priced}
+        # Trend book: top-K qualifiers at maximum weight, rest in cash.
         ranked = sorted(priced, key=lambda s: (-self.trend_score(s), s))
         chosen = [s for s in ranked if self.trend_score(s) > TREND_THRESHOLD]
         chosen = chosen[: min(TOP_K, self.max_positions)]
         return {symbol: self.max_weight for symbol in chosen}
 
     def buy_orders(self, target, orders):
+        """Append buys that move holdings up toward ``target`` weights."""
         cash_left = int(self.cash * 0.99)
         for symbol in sorted(target):
             if len(orders) >= self.max_orders or cash_left < self.min_notional:
@@ -161,6 +202,7 @@ class Bot:
             cash_left -= amount
         return orders
 
+    # -- per-batch decision -----------------------------------------------------
     def decide(self, batch):
         seq = int(batch["seq"])
         if seq < self.warmup or self.equity <= 0:
@@ -182,6 +224,7 @@ class Bot:
                 orders.append(self.make_order("sell", symbol, self.positions[symbol]))
                 exited.add(symbol)
 
+        # Rebalance flow: sells first, matching buys one batch later.
         if self.pending_target is not None:
             target = {
                 s: w for s, w in self.pending_target.items() if s not in exited
@@ -229,6 +272,7 @@ class Bot:
 
 
 def main():
+    """Line-protocol loop: hello, then reply to each batch until done."""
     bot = None
     out = sys.stdout
     for line in sys.stdin:
